@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -73,15 +72,14 @@ func TestNewAPIClientDefaultsAndHeaders(t *testing.T) {
 	if api.baseURL != DefaultBaseURL {
 		t.Fatalf("unexpected baseURL: %q", api.baseURL)
 	}
-	if api.channelVersion != "go-port" {
+	if api.channelVersion != DefaultChannelVersion {
 		t.Fatalf("unexpected channel version: %q", api.channelVersion)
 	}
 	if api.httpClient == nil {
 		t.Fatalf("expected default HTTP client")
 	}
 
-	body := []byte(`{"hello":"world"}`)
-	headers := api.buildHeaders(body)
+	headers := api.buildHeaders()
 	if headers["Content-Type"] != "application/json" {
 		t.Fatalf("unexpected content-type: %q", headers["Content-Type"])
 	}
@@ -94,8 +92,8 @@ func TestNewAPIClientDefaultsAndHeaders(t *testing.T) {
 	if headers["SKRouteTag"] != "route-a" {
 		t.Fatalf("unexpected route tag: %q", headers["SKRouteTag"])
 	}
-	if headers["Content-Length"] != strconv.Itoa(len(body)) {
-		t.Fatalf("unexpected content length: %q", headers["Content-Length"])
+	if headers["iLink-App-Id"] != "bot" || headers["iLink-App-ClientVersion"] != "132106" {
+		t.Fatalf("unexpected iLink headers: %#v", headers)
 	}
 
 	decoded, err := base64.StdEncoding.DecodeString(headers["X-WECHAT-UIN"])
@@ -105,7 +103,7 @@ func TestNewAPIClientDefaultsAndHeaders(t *testing.T) {
 	if len(decoded) == 0 {
 		t.Fatalf("expected X-WECHAT-UIN payload")
 	}
-	if api.BuildBaseInfo().ChannelVersion != "go-port" {
+	if api.BuildBaseInfo().ChannelVersion != DefaultChannelVersion {
 		t.Fatalf("unexpected base info: %#v", api.BuildBaseInfo())
 	}
 }
@@ -127,7 +125,7 @@ func TestNewSenderDefaults(t *testing.T) {
 	if sender.httpClient == nil {
 		t.Fatalf("expected sender HTTP client")
 	}
-	if sender.cdnBaseURL != DefaultBaseURL {
+	if sender.cdnBaseURL != DefaultCDNBaseURL {
 		t.Fatalf("unexpected sender CDN baseURL: %q", sender.cdnBaseURL)
 	}
 }
@@ -176,7 +174,7 @@ func TestConversationSendTextBuildsExpectedRequest(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&gotReq); err != nil {
 			t.Fatalf("decode request: %v", err)
 		}
-		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(SendMessageResponse{})
 	}))
 	defer server.Close()
 
@@ -246,7 +244,7 @@ func TestConversationSendImageSendsTextThenMedia(t *testing.T) {
 			t.Fatalf("decode request: %v", err)
 		}
 		requests = append(requests, req)
-		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(SendMessageResponse{})
 	}))
 	defer server.Close()
 

@@ -698,7 +698,7 @@ func TestPollQRStatusNonTimeoutErrorAndSendTypingDefaultTimeout(t *testing.T) {
 				}),
 			},
 		})
-		if _, err := client.pollQRStatus(context.Background(), "qr-1"); err == nil || !strings.Contains(err.Error(), "poll QR status:") || !strings.Contains(err.Error(), "network reset") {
+		if _, err := client.pollQRStatus(context.Background(), client.baseURL, "qr-1", ""); err == nil || !strings.Contains(err.Error(), "poll QR status:") || !strings.Contains(err.Error(), "network reset") {
 			t.Fatalf("unexpected pollQRStatus error: %v", err)
 		}
 	})

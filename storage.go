@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,7 +25,8 @@ func ResolveStateDir() string {
 }
 
 func SyncBufFilePath(stateDir, accountID string) string {
-	return filepath.Join(stateDir, "openclaw-weixin", "accounts", accountID+".sync.json")
+	// The account ID comes from the login response. Treat it as one filename.
+	return filepath.Join(stateDir, "openclaw-weixin", "accounts", url.PathEscape(accountID)+".sync.json")
 }
 
 func LoadSyncBuffer(filePath string) (string, error) {

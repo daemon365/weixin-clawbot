@@ -21,6 +21,9 @@ import (
 const uploadMaxRetries = 3
 const weixinMediaMaxBytes = 100 * 1024 * 1024
 
+// DefaultCDNBaseURL is used when the server returns only a query parameter.
+const DefaultCDNBaseURL = "https://novac2c.cdn.weixin.qq.com/c2c"
+
 type UploadedFileInfo struct {
 	FileKey                     string
 	DownloadEncryptedQueryParam string
@@ -117,11 +120,57 @@ func AESECBPaddedSize(plaintextSize int64) int64 {
 }
 
 func BuildCDNDownloadURL(encryptedQueryParam, cdnBaseURL string) string {
+	cdnBaseURL = firstNonEmpty(cdnBaseURL, DefaultCDNBaseURL)
 	return strings.TrimRight(cdnBaseURL, "/") + "/download?encrypted_query_param=" + url.QueryEscape(encryptedQueryParam)
 }
 
 func BuildCDNUploadURL(cdnBaseURL, uploadParam, fileKey string) string {
+	cdnBaseURL = firstNonEmpty(cdnBaseURL, DefaultCDNBaseURL)
 	return strings.TrimRight(cdnBaseURL, "/") + "/upload?encrypted_query_param=" + url.QueryEscape(uploadParam) + "&filekey=" + url.QueryEscape(fileKey)
+}
+
+// A full URL can come from an inbound message. Only follow it (and its
+// redirects) to the configured CDN origin or a Weixin HTTPS CDN.
+func fullCDNClient(client *http.Client, fullURL, cdnBaseURL string) (*http.Client, error) {
+	base, _ := url.Parse(strings.TrimSpace(cdnBaseURL))
+	allowed := func(u *url.URL) bool {
+		if u == nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			return false
+		}
+		if base != nil && u.Scheme == base.Scheme && strings.EqualFold(u.Host, base.Host) {
+			return true
+		}
+		return u.Scheme == "https" && (u.Port() == "" || u.Port() == "443") &&
+			strings.HasSuffix(strings.ToLower(u.Hostname()), ".cdn.weixin.qq.com")
+	}
+	if u, err := url.Parse(fullURL); err != nil || !allowed(u) {
+		return nil, fmt.Errorf("invalid or untrusted CDN URL")
+	}
+	if client == nil {
+		client = http.DefaultClient
+	}
+	guarded := *client
+	guarded.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !allowed(req.URL) {
+			return fmt.Errorf("untrusted CDN redirect")
+		}
+		if client.CheckRedirect != nil {
+			return client.CheckRedirect(req, via)
+		}
+		if len(via) >= 10 {
+			return fmt.Errorf("too many CDN redirects")
+		}
+		return nil
+	}
+	return &guarded, nil
+}
+
+// Keep signed CDN query parameters out of application logs.
+func cdnRequestError(err error) error {
+	if e, ok := err.(*url.Error); ok {
+		return &url.Error{Op: e.Op, URL: "[redacted]", Err: e.Err}
+	}
+	return err
 }
 
 func MIMEFromFilename(filename string) string {
@@ -159,6 +208,10 @@ func ExtensionFromContentTypeOrURL(contentType, rawURL string) string {
 }
 
 func UploadBufferToCDN(ctx context.Context, httpClient *http.Client, buf []byte, uploadParam, fileKey, cdnBaseURL string, aesKey []byte) (string, error) {
+	return uploadBufferToURL(ctx, httpClient, buf, BuildCDNUploadURL(cdnBaseURL, uploadParam, fileKey), aesKey)
+}
+
+func uploadBufferToURL(ctx context.Context, httpClient *http.Client, buf []byte, uploadURL string, aesKey []byte) (string, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{}
 	}
@@ -166,7 +219,6 @@ func UploadBufferToCDN(ctx context.Context, httpClient *http.Client, buf []byte,
 	if err != nil {
 		return "", err
 	}
-	uploadURL := BuildCDNUploadURL(cdnBaseURL, uploadParam, fileKey)
 
 	var lastErr error
 	for attempt := 1; attempt <= uploadMaxRetries; attempt++ {
@@ -178,7 +230,7 @@ func UploadBufferToCDN(ctx context.Context, httpClient *http.Client, buf []byte,
 
 		resp, err := httpClient.Do(req)
 		if err != nil {
-			lastErr = err
+			lastErr = cdnRequestError(err)
 			continue
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -206,11 +258,15 @@ func UploadBufferToCDN(ctx context.Context, httpClient *http.Client, buf []byte,
 }
 
 func DownloadAndDecryptBuffer(ctx context.Context, httpClient *http.Client, encryptedQueryParam, aesKeyBase64, cdnBaseURL string) ([]byte, error) {
+	return downloadAndDecryptURL(ctx, httpClient, BuildCDNDownloadURL(encryptedQueryParam, cdnBaseURL), aesKeyBase64)
+}
+
+func downloadAndDecryptURL(ctx context.Context, httpClient *http.Client, rawURL, aesKeyBase64 string) ([]byte, error) {
 	key, err := parseAESKey(aesKeyBase64)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := downloadCDNBytes(ctx, httpClient, BuildCDNDownloadURL(encryptedQueryParam, cdnBaseURL))
+	raw, err := downloadCDNBytes(ctx, httpClient, rawURL)
 	if err != nil {
 		return nil, err
 	}
@@ -274,32 +330,64 @@ func SaveMediaToDir(rootDir string) SaveMediaFunc {
 			ext := ExtensionFromMIME(contentType)
 			name = TempFileName("weixin-media", ext)
 		}
-		filePath := filepath.Join(dir, name)
-		if err := os.WriteFile(filePath, buffer, 0o600); err != nil {
+		if !filepath.IsLocal(name) || strings.ContainsAny(name, "/\\") {
+			return "", fmt.Errorf("invalid media filename")
+		}
+		// The original filename comes from the sender. Confine even symbolic
+		// links to the selected media directory.
+		root, err := os.OpenRoot(dir)
+		if err != nil {
 			return "", err
 		}
-		return filePath, nil
+		defer root.Close()
+		f, err := root.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+		if err != nil {
+			return "", err
+		}
+		if _, err := f.Write(buffer); err != nil {
+			f.Close()
+			return "", err
+		}
+		if err := f.Close(); err != nil {
+			return "", err
+		}
+		return filepath.Join(dir, name), nil
 	}
+}
+
+func hasCDNLocation(media *CDNMedia) bool {
+	return media != nil && (media.EncryptQueryParam != "" || strings.TrimSpace(media.FullURL) != "")
+}
+
+func downloadCDNMedia(ctx context.Context, client *http.Client, media *CDNMedia, aesKeyBase64, cdnBaseURL string) ([]byte, error) {
+	rawURL := strings.TrimSpace(media.FullURL)
+	if rawURL == "" {
+		rawURL = BuildCDNDownloadURL(media.EncryptQueryParam, cdnBaseURL)
+	} else {
+		var err error
+		client, err = fullCDNClient(client, rawURL, cdnBaseURL)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if aesKeyBase64 == "" {
+		return downloadCDNBytes(ctx, client, rawURL)
+	}
+	return downloadAndDecryptURL(ctx, client, rawURL, aesKeyBase64)
 }
 
 func DownloadMediaFromItem(ctx context.Context, item MessageItem, cdnBaseURL string, httpClient *http.Client, saveMedia SaveMediaFunc, silkToWAV SilkToWAVFunc) (*InboundMediaOptions, error) {
 	result := &InboundMediaOptions{}
 	switch item.Type {
 	case MessageItemTypeImage:
-		if item.ImageItem == nil || item.ImageItem.Media == nil || item.ImageItem.Media.EncryptQueryParam == "" {
+		if item.ImageItem == nil || !hasCDNLocation(item.ImageItem.Media) {
 			return result, nil
 		}
 		aesKeyBase64 := item.ImageItem.Media.AESKey
 		if item.ImageItem.AESKeyHex != "" {
 			aesKeyBase64 = base64.StdEncoding.EncodeToString([]byte(item.ImageItem.AESKeyHex))
 		}
-		var data []byte
-		var err error
-		if aesKeyBase64 != "" {
-			data, err = DownloadAndDecryptBuffer(ctx, httpClient, item.ImageItem.Media.EncryptQueryParam, aesKeyBase64, cdnBaseURL)
-		} else {
-			data, err = DownloadPlainCDNBuffer(ctx, httpClient, item.ImageItem.Media.EncryptQueryParam, cdnBaseURL)
-		}
+		data, err := downloadCDNMedia(ctx, httpClient, item.ImageItem.Media, aesKeyBase64, cdnBaseURL)
 		if err != nil {
 			return result, err
 		}
@@ -309,10 +397,10 @@ func DownloadMediaFromItem(ctx context.Context, item MessageItem, cdnBaseURL str
 		}
 		result.DecryptedPicPath = path
 	case MessageItemTypeVoice:
-		if item.VoiceItem == nil || item.VoiceItem.Media == nil || item.VoiceItem.Media.EncryptQueryParam == "" || item.VoiceItem.Media.AESKey == "" {
+		if item.VoiceItem == nil || !hasCDNLocation(item.VoiceItem.Media) || item.VoiceItem.Media.AESKey == "" {
 			return result, nil
 		}
-		silkBuf, err := DownloadAndDecryptBuffer(ctx, httpClient, item.VoiceItem.Media.EncryptQueryParam, item.VoiceItem.Media.AESKey, cdnBaseURL)
+		silkBuf, err := downloadCDNMedia(ctx, httpClient, item.VoiceItem.Media, item.VoiceItem.Media.AESKey, cdnBaseURL)
 		if err != nil {
 			return result, err
 		}
@@ -334,10 +422,10 @@ func DownloadMediaFromItem(ctx context.Context, item MessageItem, cdnBaseURL str
 		result.DecryptedVoicePath = path
 		result.VoiceMediaType = "audio/silk"
 	case MessageItemTypeFile:
-		if item.FileItem == nil || item.FileItem.Media == nil || item.FileItem.Media.EncryptQueryParam == "" || item.FileItem.Media.AESKey == "" {
+		if item.FileItem == nil || !hasCDNLocation(item.FileItem.Media) || item.FileItem.Media.AESKey == "" {
 			return result, nil
 		}
-		data, err := DownloadAndDecryptBuffer(ctx, httpClient, item.FileItem.Media.EncryptQueryParam, item.FileItem.Media.AESKey, cdnBaseURL)
+		data, err := downloadCDNMedia(ctx, httpClient, item.FileItem.Media, item.FileItem.Media.AESKey, cdnBaseURL)
 		if err != nil {
 			return result, err
 		}
@@ -349,10 +437,10 @@ func DownloadMediaFromItem(ctx context.Context, item MessageItem, cdnBaseURL str
 		result.DecryptedFilePath = path
 		result.FileMediaType = mime
 	case MessageItemTypeVideo:
-		if item.VideoItem == nil || item.VideoItem.Media == nil || item.VideoItem.Media.EncryptQueryParam == "" || item.VideoItem.Media.AESKey == "" {
+		if item.VideoItem == nil || !hasCDNLocation(item.VideoItem.Media) || item.VideoItem.Media.AESKey == "" {
 			return result, nil
 		}
-		data, err := DownloadAndDecryptBuffer(ctx, httpClient, item.VideoItem.Media.EncryptQueryParam, item.VideoItem.Media.AESKey, cdnBaseURL)
+		data, err := downloadCDNMedia(ctx, httpClient, item.VideoItem.Media, item.VideoItem.Media.AESKey, cdnBaseURL)
 		if err != nil {
 			return result, err
 		}
@@ -410,8 +498,9 @@ func uploadMediaToCDNWithAPI(ctx context.Context, filePath, toUserID, cdnBaseURL
 	if err != nil {
 		return nil, err
 	}
-	if uploadURLResp.UploadParam == "" {
-		return nil, fmt.Errorf("getUploadURL returned no upload_param")
+	uploadURL := strings.TrimSpace(uploadURLResp.UploadFullURL)
+	if uploadURL == "" && uploadURLResp.UploadParam == "" {
+		return nil, fmt.Errorf("getUploadURL returned no upload_param or upload_full_url")
 	}
 
 	if httpClient == nil {
@@ -422,7 +511,15 @@ func uploadMediaToCDNWithAPI(ctx context.Context, filePath, toUserID, cdnBaseURL
 		}
 	}
 
-	downloadParam, err := UploadBufferToCDN(ctx, httpClient, data, uploadURLResp.UploadParam, fileKey, cdnBaseURL, aesKey)
+	if uploadURL == "" {
+		uploadURL = BuildCDNUploadURL(cdnBaseURL, uploadURLResp.UploadParam, fileKey)
+	} else {
+		httpClient, err = fullCDNClient(httpClient, uploadURL, cdnBaseURL)
+		if err != nil {
+			return nil, err
+		}
+	}
+	downloadParam, err := uploadBufferToURL(ctx, httpClient, data, uploadURL, aesKey)
 	if err != nil {
 		return nil, err
 	}
@@ -446,7 +543,7 @@ func downloadCDNBytes(ctx context.Context, httpClient *http.Client, rawURL strin
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, cdnRequestError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

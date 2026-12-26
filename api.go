@@ -22,7 +22,10 @@ const (
 	defaultAPITimeout      = 15 * time.Second
 	defaultConfigTimeout   = 10 * time.Second
 
-	SessionExpiredErrCode = -14
+	// StaleTokenErrCode means the bot token is no longer valid.
+	StaleTokenErrCode = -14
+	// Deprecated: use StaleTokenErrCode.
+	SessionExpiredErrCode = StaleTokenErrCode
 	sessionPauseDuration  = time.Hour
 
 	configCacheTTL          = 24 * time.Hour
@@ -44,6 +47,7 @@ type APIOptions struct {
 	Token          string
 	RouteTag       string
 	ChannelVersion string
+	BotAgent       string // Optional name/version products, e.g. "MyBot/1.0 (Go)".
 	HTTPClient     *http.Client
 	AccountID      string
 }
@@ -53,6 +57,7 @@ type APIClient struct {
 	token          string
 	routeTag       string
 	channelVersion string
+	botAgent       string
 	httpClient     *http.Client
 	accountID      string
 }
@@ -89,7 +94,7 @@ func NewAPIClient(opts APIOptions) *APIClient {
 
 	channelVersion := strings.TrimSpace(opts.ChannelVersion)
 	if channelVersion == "" {
-		channelVersion = "go-port"
+		channelVersion = DefaultChannelVersion
 	}
 
 	return &APIClient{
@@ -97,6 +102,7 @@ func NewAPIClient(opts APIOptions) *APIClient {
 		token:          strings.TrimSpace(opts.Token),
 		routeTag:       strings.TrimSpace(opts.RouteTag),
 		channelVersion: channelVersion,
+		botAgent:       sanitizeBotAgent(opts.BotAgent),
 		httpClient:     httpClient,
 		accountID:      strings.TrimSpace(opts.AccountID),
 	}
@@ -112,7 +118,7 @@ func NewConfigManager(api *APIClient) *ConfigManager {
 }
 
 func (c *APIClient) BuildBaseInfo() BaseInfo {
-	return BaseInfo{ChannelVersion: c.channelVersion}
+	return BaseInfo{ChannelVersion: c.channelVersion, BotAgent: c.botAgent}
 }
 
 func (c *APIClient) GetUpdates(ctx context.Context, req GetUpdatesRequest, timeout time.Duration) (*GetUpdatesResponse, error) {
@@ -168,17 +174,66 @@ func (c *APIClient) GetUploadURL(ctx context.Context, req GetUploadURLRequest, t
 	return &resp, nil
 }
 
+// SendMessage returns an error for both HTTP failures and iLink rejections.
 func (c *APIClient) SendMessage(ctx context.Context, req SendMessageRequest, timeout time.Duration) error {
+	_, err := c.SendMessageWithResponse(ctx, req, timeout)
+	return err
+}
+
+// SendMessageWithResponse also returns the server ID used by quoted replies.
+func (c *APIClient) SendMessageWithResponse(ctx context.Context, req SendMessageRequest, timeout time.Duration) (*SendMessageResponse, error) {
 	if err := c.assertSession(); err != nil {
-		return err
+		return nil, err
 	}
 	if timeout <= 0 {
 		timeout = defaultAPITimeout
 	}
-	return c.postJSON(ctx, "ilink/bot/sendmessage", map[string]any{
+	var resp *SendMessageResponse
+	if err := c.postJSON(ctx, "ilink/bot/sendmessage", map[string]any{
 		"msg":       req.Message,
 		"base_info": c.BuildBaseInfo(),
-	}, timeout, nil)
+	}, timeout, &resp); err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, fmt.Errorf("sendMessage: empty response")
+	}
+	if resp.Ret != 0 || resp.ErrCode != 0 {
+		return resp, fmt.Errorf("sendMessage failed: ret=%d errcode=%d errmsg=%s", resp.Ret, resp.ErrCode, resp.ErrMsg)
+	}
+	return resp, nil
+}
+
+// NotifyStart reports that the bot is online. Monitor does not call it implicitly.
+func (c *APIClient) NotifyStart(ctx context.Context, timeout time.Duration) error {
+	return c.notify(ctx, "notifystart", timeout)
+}
+
+// NotifyStop reports that the bot is offline. Use a fresh context after canceling Monitor.
+func (c *APIClient) NotifyStop(ctx context.Context, timeout time.Duration) error {
+	return c.notify(ctx, "notifystop", timeout)
+}
+
+func (c *APIClient) notify(ctx context.Context, event string, timeout time.Duration) error {
+	if err := c.assertSession(); err != nil {
+		return err
+	}
+	if timeout <= 0 {
+		timeout = defaultConfigTimeout
+	}
+	var resp struct {
+		Ret    int    `json:"ret"`
+		ErrMsg string `json:"errmsg"`
+	}
+	if err := c.postJSON(ctx, "ilink/bot/msg/"+event, map[string]any{
+		"base_info": c.BuildBaseInfo(),
+	}, timeout, &resp); err != nil {
+		return err
+	}
+	if resp.Ret != 0 {
+		return fmt.Errorf("%s failed: ret=%d errmsg=%s", event, resp.Ret, resp.ErrMsg)
+	}
+	return nil
 }
 
 func (c *APIClient) GetConfig(ctx context.Context, ilinkUserID, contextToken string, timeout time.Duration) (*GetConfigResponse, error) {
@@ -220,20 +275,23 @@ func (c *APIClient) postJSON(ctx context.Context, endpoint string, payload any, 
 		return err
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 
 	endpointURL, err := joinURL(c.baseURL, endpoint)
 	if err != nil {
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpointURL.String(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL.String(), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 
-	for key, value := range c.buildHeaders(body) {
+	for key, value := range c.buildHeaders() {
 		req.Header.Set(key, value)
 	}
 
@@ -248,6 +306,10 @@ func (c *APIClient) postJSON(ctx context.Context, endpoint string, payload any, 
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// A failed QR request may echo the submitted local_token_list.
+		if strings.HasPrefix(endpoint, "ilink/bot/get_bot_qrcode?") {
+			return fmt.Errorf("get_bot_qrcode %d", resp.StatusCode)
+		}
 		return fmt.Errorf("%s %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	if out == nil {
@@ -262,18 +324,13 @@ func (c *APIClient) postJSON(ctx context.Context, endpoint string, payload any, 
 	return nil
 }
 
-func (c *APIClient) buildHeaders(body []byte) map[string]string {
-	headers := map[string]string{
-		"Content-Type":      "application/json",
-		"AuthorizationType": "ilink_bot_token",
-		"Content-Length":    fmt.Sprintf("%d", len(body)),
-		"X-WECHAT-UIN":      randomWechatUIN(),
-	}
+func (c *APIClient) buildHeaders() map[string]string {
+	headers := buildCommonHeaders(c.routeTag, c.channelVersion)
+	headers["Content-Type"] = "application/json"
+	headers["AuthorizationType"] = "ilink_bot_token"
+	headers["X-WECHAT-UIN"] = randomWechatUIN()
 	if c.token != "" {
 		headers["Authorization"] = "Bearer " + c.token
-	}
-	if c.routeTag != "" {
-		headers["SKRouteTag"] = c.routeTag
 	}
 	return headers
 }
@@ -322,7 +379,7 @@ func RemainingPause(accountID string) time.Duration {
 
 func AssertSessionActive(accountID string) error {
 	if remaining := RemainingPause(accountID); remaining > 0 {
-		return fmt.Errorf("session paused for account_id=%s, %d min remaining (errcode %d)", accountID, int(remaining.Minutes()+0.999), SessionExpiredErrCode)
+		return fmt.Errorf("session paused for account_id=%s, %d min remaining (errcode %d)", accountID, int(remaining.Minutes()+0.999), StaleTokenErrCode)
 	}
 	return nil
 }
@@ -343,13 +400,13 @@ func (m *ConfigManager) GetForUser(ctx context.Context, userID, contextToken str
 	if shouldFetch {
 		resp, err := m.api.GetConfig(ctx, userID, contextToken, 0)
 		if err == nil && resp.Ret == 0 {
+			m.mu.Lock()
 			next := configCacheEntry{
 				config:        CachedConfig{TypingTicket: resp.TypingTicket},
 				everSucceeded: true,
 				nextFetchAt:   now.Add(time.Duration(m.rand.Float64() * float64(configCacheTTL))),
 				retryDelay:    configCacheInitialRetry,
 			}
-			m.mu.Lock()
 			m.cache[userID] = next
 			m.mu.Unlock()
 			return next.config, nil
