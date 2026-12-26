@@ -2,6 +2,7 @@ package weixin
 
 type BaseInfo struct {
 	ChannelVersion string `json:"channel_version,omitempty"`
+	BotAgent       string `json:"bot_agent,omitempty"`
 }
 
 const (
@@ -28,6 +29,7 @@ type GetUploadURLRequest struct {
 type GetUploadURLResponse struct {
 	UploadParam      string `json:"upload_param,omitempty"`
 	ThumbUploadParam string `json:"thumb_upload_param,omitempty"`
+	UploadFullURL    string `json:"upload_full_url,omitempty"`
 }
 
 const (
@@ -37,12 +39,14 @@ const (
 )
 
 const (
-	MessageItemTypeNone  = 0
-	MessageItemTypeText  = 1
-	MessageItemTypeImage = 2
-	MessageItemTypeVoice = 3
-	MessageItemTypeFile  = 4
-	MessageItemTypeVideo = 5
+	MessageItemTypeNone           = 0
+	MessageItemTypeText           = 1
+	MessageItemTypeImage          = 2
+	MessageItemTypeVoice          = 3
+	MessageItemTypeFile           = 4
+	MessageItemTypeVideo          = 5
+	MessageItemTypeToolCallStart  = 11
+	MessageItemTypeToolCallResult = 12
 )
 
 const (
@@ -59,6 +63,7 @@ type CDNMedia struct {
 	EncryptQueryParam string `json:"encrypt_query_param,omitempty"`
 	AESKey            string `json:"aes_key,omitempty"`
 	EncryptType       int    `json:"encrypt_type,omitempty"`
+	FullURL           string `json:"full_url,omitempty"`
 }
 
 type ImageItem struct {
@@ -100,40 +105,65 @@ type VideoItem struct {
 	ThumbWidth  int64     `json:"thumb_width,omitempty"`
 }
 
+type ToolCallStartItem struct {
+	ToolName   string `json:"tool_name,omitempty"`
+	ToolCallID string `json:"tool_call_id,omitempty"`
+}
+
+type ToolCallResultItem struct {
+	ToolName   string `json:"tool_name,omitempty"`
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	Status     string `json:"status,omitempty"`
+}
+
+type PartialText struct {
+	Start      string `json:"start"`
+	End        string `json:"end"`
+	StartIndex int    `json:"startindex"`
+	EndIndex   int    `json:"endindex"`
+	QuoteMD5   string `json:"quotemd5,omitempty"`
+}
+
 type RefMessage struct {
+	ServerID    string       `json:"svr_id,omitempty"`
+	PartialText *PartialText `json:"partial_text,omitempty"`
 	MessageItem *MessageItem `json:"message_item,omitempty"`
 	Title       string       `json:"title,omitempty"`
 }
 
 type MessageItem struct {
-	Type         int         `json:"type,omitempty"`
-	CreateTimeMS int64       `json:"create_time_ms,omitempty"`
-	UpdateTimeMS int64       `json:"update_time_ms,omitempty"`
-	IsCompleted  bool        `json:"is_completed,omitempty"`
-	MsgID        string      `json:"msg_id,omitempty"`
-	RefMessage   *RefMessage `json:"ref_msg,omitempty"`
-	TextItem     *TextItem   `json:"text_item,omitempty"`
-	ImageItem    *ImageItem  `json:"image_item,omitempty"`
-	VoiceItem    *VoiceItem  `json:"voice_item,omitempty"`
-	FileItem     *FileItem   `json:"file_item,omitempty"`
-	VideoItem    *VideoItem  `json:"video_item,omitempty"`
+	Type               int                 `json:"type,omitempty"`
+	CreateTimeMS       int64               `json:"create_time_ms,omitempty"`
+	UpdateTimeMS       int64               `json:"update_time_ms,omitempty"`
+	IsCompleted        bool                `json:"is_completed,omitempty"`
+	MsgID              string              `json:"msg_id,omitempty"`
+	RefMessage         *RefMessage         `json:"ref_msg,omitempty"`
+	TextItem           *TextItem           `json:"text_item,omitempty"`
+	ImageItem          *ImageItem          `json:"image_item,omitempty"`
+	VoiceItem          *VoiceItem          `json:"voice_item,omitempty"`
+	FileItem           *FileItem           `json:"file_item,omitempty"`
+	VideoItem          *VideoItem          `json:"video_item,omitempty"`
+	ToolCallStartItem  *ToolCallStartItem  `json:"tool_call_start_item,omitempty"`
+	ToolCallResultItem *ToolCallResultItem `json:"tool_call_result_item,omitempty"`
 }
 
 type WeixinMessage struct {
-	Seq          int64         `json:"seq,omitempty"`
-	MessageID    int64         `json:"message_id,omitempty"`
-	FromUserID   string        `json:"from_user_id,omitempty"`
-	ToUserID     string        `json:"to_user_id,omitempty"`
-	ClientID     string        `json:"client_id,omitempty"`
-	CreateTimeMS int64         `json:"create_time_ms,omitempty"`
-	UpdateTimeMS int64         `json:"update_time_ms,omitempty"`
-	DeleteTimeMS int64         `json:"delete_time_ms,omitempty"`
-	SessionID    string        `json:"session_id,omitempty"`
-	GroupID      string        `json:"group_id,omitempty"`
-	MessageType  int           `json:"message_type,omitempty"`
-	MessageState int           `json:"message_state,omitempty"`
-	ItemList     []MessageItem `json:"item_list,omitempty"`
-	ContextToken string        `json:"context_token,omitempty"`
+	Seq           int64         `json:"seq,omitempty"`
+	MessageID     int64         `json:"message_id,omitempty"` // Use ServerMessageID for IDs larger than int64.
+	FromUserID    string        `json:"from_user_id"`
+	ToUserID      string        `json:"to_user_id,omitempty"`
+	ClientID      string        `json:"client_id,omitempty"`
+	CreateTimeMS  int64         `json:"create_time_ms,omitempty"`
+	UpdateTimeMS  int64         `json:"update_time_ms,omitempty"`
+	DeleteTimeMS  int64         `json:"delete_time_ms,omitempty"`
+	SessionID     string        `json:"session_id,omitempty"`
+	GroupID       string        `json:"group_id,omitempty"`
+	MessageType   int           `json:"message_type,omitempty"`
+	MessageState  int           `json:"message_state,omitempty"`
+	ItemList      []MessageItem `json:"item_list,omitempty"`
+	ContextToken  string        `json:"context_token,omitempty"`
+	RunID         string        `json:"run_id,omitempty"`
+	messageIDText string
 }
 
 type GetUpdatesRequest struct {
@@ -153,6 +183,13 @@ type GetUpdatesResponse struct {
 
 type SendMessageRequest struct {
 	Message *WeixinMessage `json:"msg,omitempty"`
+}
+
+type SendMessageResponse struct {
+	Ret       int    `json:"ret,omitempty"`
+	ErrCode   int    `json:"errcode,omitempty"`
+	ErrMsg    string `json:"errmsg,omitempty"`
+	MessageID string `json:"message_id,omitempty"`
 }
 
 const (

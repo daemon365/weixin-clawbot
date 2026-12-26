@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,6 +28,13 @@ const (
 	DefaultMaxQRRefresh      = 3
 )
 
+var (
+	// ErrVerifyCodeRequired means Weixin requested a pairing code but no code was provided.
+	ErrVerifyCodeRequired = errors.New("Weixin pairing code required: set Options.VerifyCode")
+	// ErrAlreadyConnected means the existing credentials remain valid and no new token was issued.
+	ErrAlreadyConnected = errors.New("Weixin bot already connected")
+)
+
 type Options struct {
 	BaseURL           string
 	BotType           string
@@ -36,6 +45,12 @@ type Options struct {
 	QRLongPollTimeout time.Duration
 	PollInterval      time.Duration
 	MaxQRRefresh      int
+	// LocalTokenList contains existing bot tokens to send during QR requests,
+	// newest first. Only the first ten non-empty tokens are sent.
+	LocalTokenList []string
+	// VerifyCode supplies the digits shown in Weixin. Retry is true when the
+	// server rejected the previous code. The callback should honor ctx.
+	VerifyCode func(ctx context.Context, retry bool) (string, error)
 }
 
 type Client struct {
@@ -48,6 +63,8 @@ type Client struct {
 	qrLongPollTimeout time.Duration
 	pollInterval      time.Duration
 	maxQRRefresh      int
+	localTokenList    []string
+	verifyCode        func(context.Context, bool) (string, error)
 }
 
 type LoginSession struct {
@@ -85,11 +102,12 @@ type qrCodeResponse struct {
 }
 
 type qrStatusResponse struct {
-	Status    string `json:"status"`
-	BotToken  string `json:"bot_token"`
-	AccountID string `json:"ilink_bot_id"`
-	BaseURL   string `json:"baseurl"`
-	UserID    string `json:"ilink_user_id"`
+	Status       string `json:"status"`
+	RedirectHost string `json:"redirect_host"`
+	BotToken     string `json:"bot_token"`
+	AccountID    string `json:"ilink_bot_id"`
+	BaseURL      string `json:"baseurl"`
+	UserID       string `json:"ilink_user_id"`
 }
 
 func NewClient(opts Options) *Client {
@@ -103,9 +121,26 @@ func NewClient(opts Options) *Client {
 		botType = DefaultBotType
 	}
 
-	httpClient := opts.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{}
+	var httpClient http.Client
+	if opts.HTTPClient != nil {
+		httpClient = *opts.HTTPClient
+	}
+	// QR redirects are handled in the protocol. Do not replay local tokens
+	// or forward pairing codes on ordinary HTTP redirects by default.
+	if httpClient.CheckRedirect == nil {
+		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+
+	tokens := make([]string, 0, 10)
+	for _, token := range opts.LocalTokenList {
+		token = strings.TrimSpace(token)
+		if token == "" {
+			continue
+		}
+		tokens = append(tokens, token)
+		if len(tokens) == 10 {
+			break
+		}
 	}
 
 	output := opts.Output
@@ -137,12 +172,14 @@ func NewClient(opts Options) *Client {
 		baseURL:           baseURL,
 		botType:           botType,
 		routeTag:          strings.TrimSpace(opts.RouteTag),
-		httpClient:        httpClient,
+		httpClient:        &httpClient,
 		output:            output,
 		qrSessionTTL:      qrSessionTTL,
 		qrLongPollTimeout: qrLongPollTimeout,
 		pollInterval:      pollInterval,
 		maxQRRefresh:      maxQRRefresh,
+		localTokenList:    tokens,
+		verifyCode:        opts.VerifyCode,
 	}
 }
 
@@ -200,7 +237,8 @@ func (c *Client) WaitLogin(ctx context.Context, session *LoginSession, opts Wait
 	if timeout <= 0 {
 		timeout = DefaultLoginTimeout
 	}
-	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	output := opts.Output
 	if output == nil {
 		output = c.output
@@ -208,23 +246,53 @@ func (c *Client) WaitLogin(ctx context.Context, session *LoginSession, opts Wait
 
 	qrRefreshCount := 1
 	scannedPrinted := false
+	pollURL := c.baseURL
+	var verifyCode string
 
-	for time.Now().Before(deadline) {
-		status, err := c.pollQRStatus(ctx, session.QRCode)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		status, err := c.pollQRStatus(ctx, pollURL, session.QRCode, verifyCode)
 		if err != nil {
 			return nil, err
 		}
 
 		switch status.Status {
 		case "wait":
+		case "scaned_but_redirect":
+			if host := status.RedirectHost; host != "" {
+				redirect, err := url.Parse("https://" + host)
+				if err != nil || redirect.Host != host || !strings.HasSuffix(strings.ToLower(host), ".weixin.qq.com") {
+					return nil, fmt.Errorf("invalid QR redirect_host")
+				}
+				pollURL = redirect.String()
+			}
+		case "need_verifycode":
+			if c.verifyCode == nil {
+				return nil, ErrVerifyCodeRequired
+			}
+			code, err := c.verifyCode(ctx, verifyCode != "")
+			if err != nil {
+				return nil, fmt.Errorf("read pairing code: %w", err)
+			}
+			verifyCode = strings.TrimSpace(code)
+			if verifyCode == "" {
+				return nil, ErrVerifyCodeRequired
+			}
+			continue
 		case "scaned":
+			verifyCode = ""
 			if !scannedPrinted && output != nil {
 				fmt.Fprintln(output, "已扫码，请在微信里确认登录。")
 				scannedPrinted = true
 			}
-		case "expired":
+		case "expired", "verify_code_blocked":
 			qrRefreshCount++
 			if qrRefreshCount > c.maxQRRefresh {
+				if status.Status == "verify_code_blocked" {
+					return nil, fmt.Errorf("login blocked: too many incorrect pairing codes")
+				}
 				return nil, fmt.Errorf("login timeout: QR code expired too many times")
 			}
 			refreshed, err := c.fetchQRCode(ctx)
@@ -235,16 +303,23 @@ func (c *Client) WaitLogin(ctx context.Context, session *LoginSession, opts Wait
 			session.QRContent = refreshed.QRCodeImgRaw
 			session.StartedAt = time.Now()
 			scannedPrinted = false
+			pollURL = c.baseURL
+			verifyCode = ""
 			if output != nil {
-				fmt.Fprintf(output, "二维码已过期，正在刷新... (%d/%d)\n", qrRefreshCount, c.maxQRRefresh)
+				fmt.Fprintf(output, "二维码已更新，请重新扫描。(%d/%d)\n", qrRefreshCount, c.maxQRRefresh)
 				if err := PrintQRCode(output, session.QRContent); err != nil {
 					fmt.Fprintf(output, "二维码内容: %s\n", session.QRContent)
 				}
 				fmt.Fprintln(output)
 			}
+		case "binded_redirect":
+			return nil, ErrAlreadyConnected
 		case "confirmed":
-			if status.AccountID == "" {
+			if strings.TrimSpace(status.AccountID) == "" {
 				return nil, fmt.Errorf("login confirmed but ilink_bot_id is missing")
+			}
+			if strings.TrimSpace(status.BotToken) == "" {
+				return nil, fmt.Errorf("login confirmed but bot_token is missing")
 			}
 			account := &Account{
 				AccountID: status.AccountID,
@@ -270,8 +345,6 @@ func (c *Client) WaitLogin(ctx context.Context, session *LoginSession, opts Wait
 			return nil, err
 		}
 	}
-
-	return nil, fmt.Errorf("login timeout after %s", timeout)
 }
 
 func PrintQRCode(w io.Writer, content string) error {
@@ -289,25 +362,11 @@ func PrintQRCode(w io.Writer, content string) error {
 }
 
 func (c *Client) fetchQRCode(ctx context.Context) (*qrCodeResponse, error) {
-	endpoint, err := joinURL(c.baseURL, "/ilink/bot/get_bot_qrcode")
-	if err != nil {
-		return nil, err
-	}
-
-	query := endpoint.Query()
-	query.Set("bot_type", c.botType)
-	endpoint.RawQuery = query.Encode()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-	if c.routeTag != "" {
-		req.Header.Set("SKRouteTag", c.routeTag)
-	}
-
+	api := NewAPIClient(APIOptions{BaseURL: c.baseURL, RouteTag: c.routeTag, HTTPClient: c.httpClient})
+	endpoint := "ilink/bot/get_bot_qrcode?bot_type=" + url.QueryEscape(c.botType)
+	payload := map[string]any{"local_token_list": c.localTokenList}
 	var resp qrCodeResponse
-	if err := c.doJSON(req, &resp); err != nil {
+	if err := api.postJSON(ctx, endpoint, payload, 0, &resp); err != nil {
 		return nil, fmt.Errorf("fetch QR code: %w", err)
 	}
 	if resp.QRCode == "" || resp.QRCodeImgRaw == "" {
@@ -316,14 +375,17 @@ func (c *Client) fetchQRCode(ctx context.Context) (*qrCodeResponse, error) {
 	return &resp, nil
 }
 
-func (c *Client) pollQRStatus(ctx context.Context, qrCode string) (*qrStatusResponse, error) {
-	endpoint, err := joinURL(c.baseURL, "/ilink/bot/get_qrcode_status")
+func (c *Client) pollQRStatus(ctx context.Context, baseURL, qrCode, verifyCode string) (*qrStatusResponse, error) {
+	endpoint, err := joinURL(baseURL, "/ilink/bot/get_qrcode_status")
 	if err != nil {
 		return nil, err
 	}
 
 	query := endpoint.Query()
 	query.Set("qrcode", qrCode)
+	if verifyCode != "" {
+		query.Set("verify_code", verifyCode)
+	}
 	endpoint.RawQuery = query.Encode()
 
 	pollCtx, cancel := context.WithTimeout(ctx, c.qrLongPollTimeout)
@@ -333,14 +395,19 @@ func (c *Client) pollQRStatus(ctx context.Context, qrCode string) (*qrStatusResp
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("iLink-App-ClientVersion", "1")
-	if c.routeTag != "" {
-		req.Header.Set("SKRouteTag", c.routeTag)
+	for key, value := range buildCommonHeaders(c.routeTag, "") {
+		req.Header.Set(key, value)
 	}
 
 	var resp qrStatusResponse
 	if err := c.doJSON(req, &resp); err != nil {
-		if errorsIsTimeout(err) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// A long poll may outlive a gateway or a network connection.
+		var networkErr net.Error
+		var status qrHTTPStatus
+		if errorsIsTimeout(err) || errors.As(err, &networkErr) || (errors.As(err, &status) && status >= 500) {
 			return &qrStatusResponse{Status: "wait"}, nil
 		}
 		return nil, fmt.Errorf("poll QR status: %w", err)
@@ -348,16 +415,24 @@ func (c *Client) pollQRStatus(ctx context.Context, qrCode string) (*qrStatusResp
 	return &resp, nil
 }
 
+type qrHTTPStatus int
+
+func (s qrHTTPStatus) Error() string { return fmt.Sprintf("unexpected status %d", s) }
+
 func (c *Client) doJSON(req *http.Request, out any) error {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		// The request URL can include the QR challenge and verification code.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return urlErr.Err
+		}
 		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return qrHTTPStatus(resp.StatusCode)
 	}
 
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -60,6 +61,7 @@ type SenderOptions struct {
 	Token          string
 	RouteTag       string
 	ChannelVersion string
+	BotAgent       string
 	HTTPClient     *http.Client
 	Timeout        time.Duration
 	AccountID      string
@@ -76,6 +78,7 @@ type Sender struct {
 type Target struct {
 	ToUserID     string
 	ContextToken string
+	RunID        string // Groups progress items and replies for one run.
 }
 
 type MessageSender interface {
@@ -98,6 +101,11 @@ type MessageContext struct {
 	AccountID         string
 	OriginatingTo     string
 	MessageSID        string
+	MessageSIDFull    string
+	ReplyToID         string
+	ReplyToBody       string
+	ReplyToQuoteText  string
+	ReplyToIsQuote    bool
 	Timestamp         int64
 	Provider          string
 	ChatType          string
@@ -127,6 +135,7 @@ func NewSender(opts SenderOptions) *Sender {
 			Token:          opts.Token,
 			RouteTag:       opts.RouteTag,
 			ChannelVersion: opts.ChannelVersion,
+			BotAgent:       opts.BotAgent,
 			HTTPClient:     opts.HTTPClient,
 			AccountID:      opts.AccountID,
 		})
@@ -143,15 +152,15 @@ func NewSender(opts SenderOptions) *Sender {
 
 	cdnBaseURL := strings.TrimSpace(opts.CDNBaseURL)
 	if cdnBaseURL == "" {
-		if apiClient, ok := api.(*APIClient); ok {
-			cdnBaseURL = strings.TrimSpace(apiClient.baseURL)
-		}
-	}
-	if cdnBaseURL == "" {
+		// Custom gateways may serve the API and CDN on the same origin.
 		cdnBaseURL = strings.TrimSpace(opts.BaseURL)
-	}
-	if cdnBaseURL == "" {
-		cdnBaseURL = DefaultBaseURL
+		if apiClient, ok := api.(*APIClient); ok {
+			cdnBaseURL = apiClient.baseURL
+		}
+		u, err := url.Parse(cdnBaseURL)
+		if cdnBaseURL == "" || (err == nil && strings.HasSuffix(strings.ToLower(u.Hostname()), ".weixin.qq.com")) {
+			cdnBaseURL = DefaultCDNBaseURL
+		}
 	}
 
 	return &Sender{
@@ -171,6 +180,14 @@ func (s *Sender) Conversation(target Target) *Conversation {
 
 func (c *Conversation) SendText(ctx context.Context, text string) (string, error) {
 	return c.sender.sendText(ctx, c.target, text)
+}
+
+// SendItem sends one structured item, such as tool call progress, and returns its client ID.
+func (c *Conversation) SendItem(ctx context.Context, item MessageItem) (string, error) {
+	if err := c.target.validate("sendItem"); err != nil {
+		return "", err
+	}
+	return c.sender.sendItems(ctx, c.target, "", item)
 }
 
 func (c *Conversation) SendImage(ctx context.Context, text string, uploaded UploadedFileInfo) (string, error) {
@@ -195,7 +212,10 @@ func (s *Sender) sendText(ctx context.Context, target Target, text string) (stri
 	}
 
 	clientID := GenerateID("openclaw-weixin")
-	req := buildTextMessageRequest(target, text, clientID)
+	req := buildMessageRequest(target, clientID)
+	if text != "" {
+		req.Message.ItemList = []MessageItem{{Type: MessageItemTypeText, TextItem: &TextItem{Text: text}}}
+	}
 	if err := s.api.SendMessage(ctx, req, s.timeout); err != nil {
 		return "", err
 	}
@@ -206,21 +226,21 @@ func (s *Sender) sendImage(ctx context.Context, target Target, text string, uplo
 	if err := target.validate("sendImage"); err != nil {
 		return "", err
 	}
-	return s.sendMediaItems(ctx, target, text, buildImageMessageItem(uploaded))
+	return s.sendItems(ctx, target, text, buildImageMessageItem(uploaded))
 }
 
 func (s *Sender) sendVideo(ctx context.Context, target Target, text string, uploaded UploadedFileInfo) (string, error) {
 	if err := target.validate("sendVideo"); err != nil {
 		return "", err
 	}
-	return s.sendMediaItems(ctx, target, text, buildVideoMessageItem(uploaded))
+	return s.sendItems(ctx, target, text, buildVideoMessageItem(uploaded))
 }
 
 func (s *Sender) sendFile(ctx context.Context, target Target, text, fileName string, uploaded UploadedFileInfo) (string, error) {
 	if err := target.validate("sendFile"); err != nil {
 		return "", err
 	}
-	return s.sendMediaItems(ctx, target, text, buildFileMessageItem(fileName, uploaded))
+	return s.sendItems(ctx, target, text, buildFileMessageItem(fileName, uploaded))
 }
 
 func (s *Sender) sendMediaFile(ctx context.Context, target Target, filePath, text string) (string, error) {
@@ -251,14 +271,7 @@ func (s *Sender) sendMediaFile(ctx context.Context, target Target, filePath, tex
 	}
 }
 
-func buildTextMessageRequest(target Target, text, clientID string) SendMessageRequest {
-	items := make([]MessageItem, 0, 1)
-	if text != "" {
-		items = append(items, MessageItem{
-			Type:     MessageItemTypeText,
-			TextItem: &TextItem{Text: text},
-		})
-	}
+func buildMessageRequest(target Target, clientID string, items ...MessageItem) SendMessageRequest {
 	return SendMessageRequest{
 		Message: &WeixinMessage{
 			ToUserID:     target.ToUserID,
@@ -267,34 +280,22 @@ func buildTextMessageRequest(target Target, text, clientID string) SendMessageRe
 			MessageState: MessageStateFinish,
 			ItemList:     items,
 			ContextToken: target.ContextToken,
+			RunID:        target.RunID,
 		},
 	}
 }
 
-func buildItemMessageRequest(target Target, item MessageItem, clientID string) SendMessageRequest {
-	return SendMessageRequest{
-		Message: &WeixinMessage{
-			ToUserID:     target.ToUserID,
-			ClientID:     clientID,
-			MessageType:  MessageTypeBot,
-			MessageState: MessageStateFinish,
-			ItemList:     []MessageItem{item},
-			ContextToken: target.ContextToken,
-		},
-	}
-}
-
-func (s *Sender) sendMediaItems(ctx context.Context, target Target, text string, mediaItem MessageItem) (string, error) {
+func (s *Sender) sendItems(ctx context.Context, target Target, text string, messageItem MessageItem) (string, error) {
 	items := make([]MessageItem, 0, 2)
 	if text != "" {
 		items = append(items, MessageItem{Type: MessageItemTypeText, TextItem: &TextItem{Text: text}})
 	}
-	items = append(items, mediaItem)
+	items = append(items, messageItem)
 
 	var lastID string
 	for _, item := range items {
 		lastID = GenerateID("openclaw-weixin")
-		if err := s.api.SendMessage(ctx, buildItemMessageRequest(target, item, lastID), s.timeout); err != nil {
+		if err := s.api.SendMessage(ctx, buildMessageRequest(target, lastID, item), s.timeout); err != nil {
 			return "", err
 		}
 	}
@@ -403,17 +404,19 @@ func BodyFromItemList(items []MessageItem) string {
 func WeixinMessageToContext(msg WeixinMessage, accountID string, opts *InboundMediaOptions) MessageContext {
 	fromUserID := msg.FromUserID
 	ctx := MessageContext{
-		Body:          BodyFromItemList(msg.ItemList),
-		From:          fromUserID,
-		To:            fromUserID,
-		AccountID:     accountID,
-		OriginatingTo: fromUserID,
-		MessageSID:    GenerateID("openclaw-weixin"),
-		Timestamp:     msg.CreateTimeMS,
-		Provider:      "openclaw-weixin",
-		ChatType:      "direct",
-		ContextToken:  msg.ContextToken,
+		Body:           messageBody(msg.ItemList),
+		From:           fromUserID,
+		To:             fromUserID,
+		AccountID:      accountID,
+		OriginatingTo:  fromUserID,
+		MessageSID:     GenerateID("openclaw-weixin"),
+		MessageSIDFull: msg.ServerMessageID(),
+		Timestamp:      msg.CreateTimeMS,
+		Provider:       "openclaw-weixin",
+		ChatType:       "direct",
+		ContextToken:   msg.ContextToken,
 	}
+	ctx.applyQuote(msg.ItemList)
 	if opts != nil {
 		switch {
 		case opts.DecryptedPicPath != "":

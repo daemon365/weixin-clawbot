@@ -50,6 +50,9 @@ func Monitor(ctx context.Context, opts MonitorOptions) error {
 		}
 
 		resp, err := opts.API.GetUpdates(ctx, GetUpdatesRequest{GetUpdatesBuf: getUpdatesBuf}, nextTimeout)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			consecutiveFailures++
 			if opts.OnError != nil {
@@ -70,9 +73,11 @@ func Monitor(ctx context.Context, opts MonitorOptions) error {
 			nextTimeout = time.Duration(resp.LongPollingTimeoutMS) * time.Millisecond
 		}
 		if resp.Ret != 0 || resp.ErrCode != 0 {
-			if resp.ErrCode == SessionExpiredErrCode || resp.Ret == SessionExpiredErrCode {
-				PauseSession(opts.AccountID)
-				if err := sleepContext(ctx, RemainingPause(opts.AccountID)); err != nil {
+			if resp.ErrCode == StaleTokenErrCode || resp.Ret == StaleTokenErrCode {
+				consecutiveFailures = 0
+				accountID := firstNonEmpty(opts.AccountID, opts.API.accountID)
+				PauseSession(accountID)
+				if err := sleepContext(ctx, RemainingPause(accountID)); err != nil {
 					return err
 				}
 				continue

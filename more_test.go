@@ -37,6 +37,9 @@ func TestResolveStateDirAndHelpers(t *testing.T) {
 	if got := SyncBufFilePath("/state-root", "bot@im.bot"); got != filepath.Join("/state-root", "openclaw-weixin", "accounts", "bot@im.bot.sync.json") {
 		t.Fatalf("unexpected sync buf path: %q", got)
 	}
+	if got := SyncBufFilePath("/state-root", "../user/other"); filepath.Dir(got) != filepath.Join("/state-root", "openclaw-weixin", "accounts") {
+		t.Fatalf("sync file escaped the account directory: %q", got)
+	}
 
 	if got := stringsTrimSpace(" \n hello \t "); got != "hello" {
 		t.Fatalf("unexpected trimmed string: %q", got)
@@ -323,7 +326,7 @@ func TestConversationSendVideoAndFile(t *testing.T) {
 			t.Fatalf("decode request: %v", err)
 		}
 		requests = append(requests, req)
-		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(SendMessageResponse{})
 	}))
 	defer server.Close()
 
@@ -523,7 +526,7 @@ func TestUploadWrappersAndConversationSendMediaFile(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(GetUploadURLResponse{UploadParam: "upload-param"})
 				return
 			}
-			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(SendMessageResponse{})
 		case "/upload":
 			w.Header().Set("x-encrypted-param", "download-param")
 			w.WriteHeader(http.StatusOK)
@@ -932,6 +935,15 @@ func TestWaitLoginErrorBranches(t *testing.T) {
 			wantErr:    "ilink_bot_id is missing",
 		},
 		{
+			name: "missing token on confirmed",
+			statusResp: map[string]string{
+				"status":       "confirmed",
+				"ilink_bot_id": "bot",
+				"bot_token":    "  ",
+			},
+			wantErr: "bot_token is missing",
+		},
+		{
 			name: "unexpected status",
 			statusResp: map[string]string{
 				"status": "mystery",
@@ -1050,7 +1062,7 @@ func TestPollQRStatusTimeoutReturnsWait(t *testing.T) {
 		},
 	})
 
-	status, err := client.pollQRStatus(context.Background(), "qr-1")
+	status, err := client.pollQRStatus(context.Background(), client.baseURL, "qr-1", "")
 	if err != nil {
 		t.Fatalf("pollQRStatus returned error: %v", err)
 	}

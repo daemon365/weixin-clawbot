@@ -1,135 +1,104 @@
 <p align="center">
-  <a href="https://pkg.go.dev/github.com/daemon365/weixin-clawbot"><img src="https://pkg.go.dev/badge/github.com/daemon365/weixin-clawbot" alt="GoDoc"></a>
-  <a href="https://codecov.io/gh/daemon365/weixin-clawbot"><img src="https://codecov.io/gh/daemon365/weixin-clawbot/branch/main/graph/badge.svg" alt="Codecov"></a>
+  <a href="https://pkg.go.dev/github.com/daemon365/weixin-clawbot"><img src="https://pkg.go.dev/badge/github.com/daemon365/weixin-clawbot.svg" alt="Go Reference"></a>
+  <a href="https://app.codecov.io/gh/daemon365/weixin-clawbot"><img src="https://codecov.io/gh/daemon365/weixin-clawbot/branch/main/graph/badge.svg" alt="Codecov"></a>
 </p>
-
 
 # weixin-clawbot
 
-[中文文档 / Chinese](./README_CN.md)
+[中文文档](./README_CN.md)
 
-Go package for the Weixin QR login flow and bot API used by OpenClaw.
+Build a Weixin (WeChat) bot in Go. Scan a QR code to sign in, receive messages by long polling, and reply with text, images, videos or files. The library also handles CDN uploads and downloads.
 
-## About
-
-**weixin-clawbot** is a Go library for integrating with WeChat (Weixin) as a bot via the [iLink](https://ilinkai.weixin.qq.com) Bot platform. It serves as the underlying client for the [OpenClaw](https://github.com/daemon365) WeChat plugin.
-
-It addresses the core problem of how to log into WeChat as a bot, receive messages, and reply automatically from Go code. The main capabilities are:
-
-1. **QR-code login**: Renders a QR code in the terminal; after the user scans it with their phone, the library persists the login credentials so subsequent runs don't require re-scanning.
-2. **Message monitoring**: Receives messages from WeChat contacts and groups in real time using long polling.
-3. **Message sending**: Sends text, image, video, and file messages to individual users or groups.
-4. **Media handling**: Uploads media files to the CDN (with AES-ECB encryption) and downloads inbound media to local storage.
-
-If you are building a WeChat chatbot, automated messaging system, or customer-service bot, this library provides the low-level building blocks you need.
+This independent Go port implements parts of the [iLink Bot protocol](https://github.com/Tencent/openclaw-weixin/blob/v2.4.10/docs/protocol.md) used by [Tencent’s Weixin plugin](https://github.com/Tencent/openclaw-weixin/tree/v2.4.10) for [OpenClaw](https://github.com/openclaw/openclaw). The reference npm package is `@tencent-weixin/openclaw-weixin@2.4.10`. The Go library runs without Node.js or OpenClaw.
 
 ## Install
+
+The package requires Go 1.24 or later. Run this command in a Go module to install the latest tagged release.
 
 ```bash
 go get github.com/daemon365/weixin-clawbot
 ```
 
-```go
-import weixin "github.com/daemon365/weixin-clawbot"
-```
+If your release lacks the `VerifyCode` callback used below, run `go get github.com/daemon365/weixin-clawbot@main` to use the main branch.
 
-## Features
+## Quick start
 
-- Interactive Weixin QR login with local account persistence
-- Long-poll message monitoring with sync buffer persistence
-- Text, image, video, and file sending helpers
-- CDN upload/download helpers with AES-ECB handling
-- Utilities for inbound media download and message conversion
-
-## Quick Start
-
-### 1. Login
+Save the program as `main.go` and run `go run .`. Scan the QR code in Weixin and enter the pairing code if prompted. Send the bot `ping` to get a `pong` reply.
 
 ```go
 package main
 
 import (
 	"context"
+	"fmt"
 	"log"
-	"os"
+	"path/filepath"
 
 	weixin "github.com/daemon365/weixin-clawbot"
 )
 
 func main() {
-	client := weixin.NewClient(weixin.Options{})
+	ctx := context.Background()
+	dir := filepath.Join(weixin.ResolveStateDir(), "weixin-clawbot")
+	client := weixin.NewClient(weixin.Options{
+		VerifyCode: func(context.Context, bool) (string, error) {
+			fmt.Print("Enter the code shown in Weixin: ")
+			var code string
+			_, err := fmt.Scanln(&code)
+			return code, err
+		},
+	})
+	account, err := client.LoginInteractive(ctx, weixin.InteractiveLoginOptions{SaveDir: dir})
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Println("Account", account.AccountID)
 
-	account, err := client.LoginInteractive(context.Background(), weixin.InteractiveLoginOptions{
-		Output:  os.Stdout,
-		SaveDir: ".weixin-accounts",
+	api := weixin.NewAPIClient(weixin.APIOptions{
+		BaseURL:   account.BaseURL,
+		Token:     account.BotToken,
+		AccountID: account.AccountID,
+	})
+	sender := weixin.NewSender(weixin.SenderOptions{API: api})
+	err = weixin.Monitor(ctx, weixin.MonitorOptions{
+		API:         api,
+		AccountID:   account.AccountID,
+		SyncBufPath: weixin.SyncBufFilePath(dir, account.AccountID),
+		OnMessages: func(ctx context.Context, messages []weixin.WeixinMessage) error {
+			for _, msg := range messages {
+				if msg.MessageType != weixin.MessageTypeUser || msg.ContextToken == "" ||
+					weixin.BodyFromItemList(msg.ItemList) != "ping" {
+					continue
+				}
+				chat := sender.Conversation(weixin.Target{
+					ToUserID:     msg.FromUserID,
+					ContextToken: msg.ContextToken,
+				})
+				if _, err := chat.SendText(ctx, "pong"); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
-
-	log.Printf("account=%s token=%s", account.AccountID, account.BotToken)
 }
 ```
 
-### 2. Send a text message
+## Using the client
 
-```go
-ctx := context.Background()
+- The example starts a new QR login on each run. To reuse saved credentials, replace the client setup and login with `account, err := weixin.LoadAccount(dir, accountID)`, using the account ID printed on the first run. **Keep account files private.** They contain the bot token in plain text.
+- `Options.VerifyCode` lets your app collect the pairing code. If Weixin requests a code and the callback is missing, login returns `weixin.ErrVerifyCodeRequired`.
+- `MonitorOptions.AllowFrom` restricts which senders reach your callback. Returning an error from `OnMessages` stops the monitor.
+- Use the sender ID and context token from the same incoming message for replies. To send a local file, call `chat.SendMediaFile(ctx, path, caption)`.
+- To recognize an existing binding, pass up to ten saved tokens in `Options.LocalTokenList`, newest first. If login returns `weixin.ErrAlreadyConnected`, reuse the saved account. The server did not issue new credentials.
+- Use `msg.ServerMessageID()` for the full incoming ID. `APIClient.SendMessageWithResponse` returns the server-assigned ID. `Conversation.SendText` still returns the client ID.
+- `WeixinMessageToContext` keeps the current message in `Body` and the quote in `ReplyToID`, `ReplyToBody` and `ReplyToQuoteText`. For ID-only quotes, look up the original in your own conversation history.
+- Use `Conversation.SendItem` with `Target.RunID` for tool progress. Call `APIClient.NotifyStart` and `NotifyStop` explicitly if your app reports its online status.
+- Full media URLs must use the configured CDN origin or an HTTPS host under `*.cdn.weixin.qq.com`. By default, the client uses `DefaultCDNBaseURL` when iLink supplies only a query parameter.
 
-sender := weixin.NewSender(weixin.SenderOptions{
-	BaseURL:      "https://ilinkai.weixin.qq.com",
-	Token:        "YOUR_BOT_TOKEN",
-	Timeout:      15 * time.Second,
-})
-conversation := sender.Conversation(weixin.Target{
-	ToUserID:     "user@im.wechat",
-	ContextToken: "YOUR_CONTEXT_TOKEN",
-})
+## License
 
-clientID, err := conversation.SendText(ctx, "hello from bot")
-if err != nil {
-	log.Fatal(err)
-}
-
-log.Println("sent:", clientID)
-```
-
-### 3. Monitor updates
-
-```go
-api := weixin.NewAPIClient(weixin.APIOptions{
-	BaseURL: "https://ilinkai.weixin.qq.com",
-	Token:   "YOUR_BOT_TOKEN",
-})
-
-err := weixin.Monitor(context.Background(), weixin.MonitorOptions{
-	API:         api,
-	AccountID:   "bot@im.bot",
-	SyncBufPath: weixin.SyncBufFilePath(weixin.ResolveStateDir(), "bot@im.bot"),
-	OnMessages: func(ctx context.Context, messages []weixin.WeixinMessage) error {
-		for _, msg := range messages {
-			log.Printf("from=%s body=%s", msg.FromUserID, weixin.BodyFromItemList(msg.ItemList))
-		}
-		return nil
-	},
-})
-if err != nil {
-	log.Fatal(err)
-}
-```
-
-## Main Types
-
-- `Client`: QR login flow
-- `APIClient`: ilink bot API wrapper
-- `Sender`: reusable outbound sender
-- `Conversation`: bound sender for one `ToUserID` + `ContextToken`
-- `Target`: outbound conversation target
-- `MonitorOptions`: long-poll monitor configuration
-- `UploadedFileInfo`: CDN upload result
-
-## Notes
-
-- The package name is `weixin`, while the module import path is `github.com/daemon365/weixin-clawbot`.
-- Account files are stored as base64url-encoded filenames to avoid unsafe path characters.
-- `Target.ContextToken` is required for outbound messaging.
+This project uses the [MIT license](./LICENSE). Portions are adapted from Tencent’s Weixin plugin under its [MIT license](./LICENSE.tencent).
